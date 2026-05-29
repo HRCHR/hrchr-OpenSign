@@ -60,8 +60,146 @@ async function uploadFile(pdfName, filepath) {
   }
 }
 
+// HRCHR addition v2.37.0-hrchr1 — start
+// Helpers to merge client-submitted signer field responses into the
+// document Placeholders array on the SAME PUT that flips IsCompleted /
+// SignedUrl / AuditTrail. Server-trusted: signerObjectId always comes
+// from the Parse-resolved signUser; capturedAt is the server clock;
+// raw signer URL / secrets / large objects are rejected.
+const HRCHR_MAX_RESPONSE_COUNT = 300;
+const HRCHR_MAX_VALUE_STR_LEN = 10000;
+const HRCHR_MAX_FIELD_NAME_LEN = 190;
+const HRCHR_MAX_ARRAY_LEN = 256;
+const HRCHR_VALUE_SOURCE = 'client_widget_state';
+const HRCHR_SOURCE_TAG = 'opensign_sign_submit_v1';
+const HRCHR_EXCLUDED_TYPES = new Set(['signature', 'initials', 'stamp', 'image']);
+
+function hrchrCoerceJsonSafeValue(v) {
+  if (v === null || typeof v === 'undefined') return null;
+  if (typeof v === 'boolean' || typeof v === 'number') return v;
+  if (typeof v === 'string') {
+    // Hard-reject URL-shaped strings to defend against exfiltration via
+    // response values (no legitimate signer text starts with http://).
+    if (/^https?:\/\//i.test(v)) return null;
+    return v.length > HRCHR_MAX_VALUE_STR_LEN
+      ? v.slice(0, HRCHR_MAX_VALUE_STR_LEN)
+      : v;
+  }
+  if (Array.isArray(v)) {
+    return v
+      .filter(x => x !== null && typeof x !== 'undefined')
+      .map(x => hrchrCoerceJsonSafeValue(x))
+      .filter(x => x !== null)
+      .slice(0, HRCHR_MAX_ARRAY_LEN);
+  }
+  return null;
+}
+
+function sanitizeHrchrResponses(input) {
+  if (!Array.isArray(input)) return [];
+  const out = [];
+  for (const r of input) {
+    if (!r || typeof r !== 'object') continue;
+    const fieldName =
+      typeof r.fieldName === 'string'
+        ? r.fieldName.slice(0, HRCHR_MAX_FIELD_NAME_LEN)
+        : '';
+    if (!fieldName) continue;
+    const type = typeof r.type === 'string' ? r.type : '';
+    if (HRCHR_EXCLUDED_TYPES.has(type)) continue;
+    out.push({
+      placeholderId:
+        typeof r.placeholderId === 'number' || typeof r.placeholderId === 'string'
+          ? r.placeholderId
+          : null,
+      fieldName,
+      type: type || null,
+      response: hrchrCoerceJsonSafeValue(r.response),
+      page: typeof r.page === 'number' ? r.page : null,
+      posKey: typeof r.posKey === 'string' ? r.posKey.slice(0, 128) : null,
+      required: r.required === true,
+      signerRole: typeof r.signerRole === 'string' ? r.signerRole.slice(0, 64) : null,
+    });
+    if (out.length >= HRCHR_MAX_RESPONSE_COUNT) break;
+  }
+  return out;
+}
+
+function mergeHrchrResponsesIntoPlaceholders(placeholders, responses, signerObjectId) {
+  if (!Array.isArray(placeholders) || placeholders.length === 0) {
+    return { merged: placeholders, changed: false };
+  }
+  if (!Array.isArray(responses) || responses.length === 0) {
+    return { merged: placeholders, changed: false };
+  }
+  if (!signerObjectId) {
+    return { merged: placeholders, changed: false };
+  }
+  const capturedAt = new Date().toISOString();
+  const cloned = JSON.parse(JSON.stringify(placeholders));
+  let changed = false;
+  for (const ph of cloned) {
+    if (!ph || typeof ph !== 'object') continue;
+    // Only touch placeholders owned by the signer who just signed —
+    // prevents cross-signer overwrite on multi-signer documents.
+    if (ph.signerObjId !== signerObjectId) continue;
+    const phId = ph.Id != null ? ph.Id : ph.id != null ? ph.id : null;
+    const pages = Array.isArray(ph.placeHolder) ? ph.placeHolder : [];
+    for (const pg of pages) {
+      if (!pg || typeof pg !== 'object') continue;
+      const positions = Array.isArray(pg.pos) ? pg.pos : [];
+      for (const p of positions) {
+        if (!p || typeof p !== 'object' || !p.options || typeof p.options !== 'object') {
+          continue;
+        }
+        const name = typeof p.options.name === 'string' ? p.options.name : '';
+        if (!name) continue;
+        const type = typeof p.type === 'string' ? p.type : '';
+        if (HRCHR_EXCLUDED_TYPES.has(type)) continue;
+        // Idempotent: never overwrite a previously captured hrchrResponse.
+        if (p.options.hrchrResponse) continue;
+        // Match by (placeholderId, fieldName); fall back to
+        // (fieldName + page + posKey) if the client didn't send a
+        // placeholderId.
+        const match = responses.find(r => {
+          if (r.fieldName !== name) return false;
+          if (phId != null && r.placeholderId != null) {
+            return r.placeholderId === phId;
+          }
+          if (phId == null || r.placeholderId == null) {
+            const pageMatch =
+              r.page == null || pg.pageNumber == null || r.page === pg.pageNumber;
+            const keyMatch =
+              r.posKey == null || p.key == null || String(r.posKey) === String(p.key);
+            return pageMatch && keyMatch;
+          }
+          return false;
+        });
+        if (!match) continue;
+        // Every value here is server-computed or server-validated.
+        p.options.hrchrResponse = {
+          value: match.response,
+          value_source: HRCHR_VALUE_SOURCE,
+          type: type || null,
+          fieldName: name,
+          signerObjectId: signerObjectId,
+          capturedAt: capturedAt,
+          source: HRCHR_SOURCE_TAG,
+          page: typeof pg.pageNumber === 'number' ? pg.pageNumber : null,
+          posKey: p.key != null ? String(p.key).slice(0, 128) : null,
+          required:
+            p.options.status === 'required' || p.options.required === true,
+        };
+        changed = true;
+      }
+    }
+  }
+  return { merged: cloned, changed };
+}
+// HRCHR addition v2.37.0-hrchr1 — end
+
 // `updateDoc` is used to update signedUrl, AuditTrail, Iscompleted in document
-async function updateDoc(docId, url, userId, ipAddress, data, className, sign, documentHash) {
+async function updateDoc(docId, url, userId, ipAddress, data, className, sign, documentHash, hrchrResponsesRaw) {
   try {
     const UserPtr = { __type: 'Pointer', className: className, objectId: userId };
     const obj = {
@@ -102,6 +240,26 @@ async function updateDoc(docId, url, userId, ipAddress, data, className, sign, d
     const body = { SignedUrl: url, AuditTrail: updateAuditTrail, IsCompleted: isCompleted };
     if (documentHash && isCompleted) {
       body.DocumentHash = documentHash;
+    }
+    // HRCHR addition v2.37.0-hrchr1 — merge sanitized signer field
+    // responses into Placeholders on the same PUT. Failure inside this
+    // block MUST NOT break the existing SignedUrl/AuditTrail/IsCompleted
+    // write; the try/catch keeps the legacy contract intact.
+    try {
+      const sanitized = sanitizeHrchrResponses(hrchrResponsesRaw);
+      if (sanitized.length > 0) {
+        const { merged, changed } = mergeHrchrResponsesIntoPlaceholders(
+          data.Placeholders,
+          sanitized,
+          userId
+        );
+        if (changed) {
+          body.Placeholders = merged;
+        }
+      }
+    } catch (e) {
+      // Never echo raw response values into logs.
+      console.log('hrchrResponse merge skipped due to internal error');
     }
     const signedRes = await axios.put(`${docUrl}/${docId}`, body, { headers });
     return {
@@ -360,6 +518,12 @@ async function PDF(req) {
     const mailProvider = req.params.mailProvider || '';
     const sign = req.params.signature || '';
     const publicUrl = req.headers.public_url;
+    // HRCHR addition v2.37.0-hrchr1 — accept signer field responses from
+    // the HRCHR-patched client. Vanilla upstream clients omit this param;
+    // when absent or non-array, the existing flow is byte-identical.
+    const hrchrResponsesRaw = Array.isArray(req.params.hrchrResponses)
+      ? req.params.hrchrResponses
+      : null;
     // below bode is used to get info of docId
     const docQuery = new Parse.Query('contracts_Document');
     docQuery.include('ExtUserPtr,Signers,ExtUserPtr.TenantId,Bcc,CreatedBy');
@@ -475,7 +639,8 @@ async function PDF(req) {
           _resDoc, // auditTrail, signers, etc data
           className, // className based on flow
           sign, // sign base64
-          isCompleted ? documentHash : undefined
+          isCompleted ? documentHash : undefined,
+          hrchrResponsesRaw // HRCHR addition v2.37.0-hrchr1 — sanitized + merged inside updateDoc
         );
         sendNotifyMail(_resDoc, signUser, mailProvider, publicUrl);
         saveFileUsage(pdfSize, data.imageUrl, _resDoc?.CreatedBy?.objectId);

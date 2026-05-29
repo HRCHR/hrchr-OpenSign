@@ -807,6 +807,115 @@ export const handleSignYourselfImageResize = (
   setXyPosition(updated);
 };
 
+// HRCHR addition v2.37.0-hrchr1 — start
+// Build a sanitized hrchrResponses[] from the current widgets[] state at
+// signing-submit time. The HRCHR-customized signPdf Cloud function merges
+// these into contracts_Document.Placeholders[*].placeHolder[*].pos[*].options.hrchrResponse
+// BEFORE the PDF is flattened, so HRCHR can read structured signed values
+// back without parsing the flattened PDF. Signature/initials/stamp/image
+// placeholders are excluded because their visual artifact already lives
+// on AuditTrail.Signature. The extractor NEVER includes raw signer email,
+// SignedUrl, URL, CertificateUrl, WebhookUrl, tokens, or any secret.
+// Stock upstream OpenSign servers ignore unknown params on Parse.Cloud.run,
+// so attaching params.hrchrResponses is safe against a vanilla backend.
+const HRCHR_EXCLUDED_TYPES = new Set([
+  "signature",
+  "initials",
+  "stamp",
+  "image"
+]);
+const HRCHR_MAX_RESPONSES = 300;
+const HRCHR_MAX_STRING_LEN = 10000;
+
+const hrchrReadFieldValue = (pos) => {
+  const o = pos && pos.options ? pos.options : null;
+  if (!o) return null;
+  if (
+    pos.type === "checkbox" &&
+    Array.isArray(o.response) &&
+    Array.isArray(o.values)
+  ) {
+    return o.response
+      .map((idx) =>
+        typeof idx === "number" && idx >= 0 && idx < o.values.length
+          ? o.values[idx]
+          : null
+      )
+      .filter((v) => typeof v === "string");
+  }
+  if (
+    typeof o.response !== "undefined" &&
+    o.response !== null &&
+    o.response !== ""
+  ) {
+    return o.response;
+  }
+  if (
+    o.isReadOnly &&
+    typeof o.defaultValue !== "undefined" &&
+    o.defaultValue !== null &&
+    o.defaultValue !== ""
+  ) {
+    return o.defaultValue;
+  }
+  return null;
+};
+
+const hrchrCoerceJsonSafe = (v) => {
+  if (v === null || typeof v === "undefined") return null;
+  if (typeof v === "boolean" || typeof v === "number") return v;
+  if (typeof v === "string") {
+    return v.length > HRCHR_MAX_STRING_LEN
+      ? v.slice(0, HRCHR_MAX_STRING_LEN)
+      : v;
+  }
+  if (Array.isArray(v)) {
+    return v
+      .filter((x) => x !== null && typeof x !== "undefined")
+      .map((x) => hrchrCoerceJsonSafe(x))
+      .filter((x) => x !== null)
+      .slice(0, 256);
+  }
+  return null;
+};
+
+const buildHrchrResponsesFromWidgets = (widgets) => {
+  if (!Array.isArray(widgets) || widgets.length === 0) return [];
+  const out = [];
+  for (const widget of widgets) {
+    if (!widget || typeof widget !== "object") continue;
+    const placeholderId =
+      widget.Id != null ? widget.Id : widget.id != null ? widget.id : null;
+    const signerRole =
+      typeof widget.Role === "string" ? widget.Role : null;
+    const positions = Array.isArray(widget.pos) ? widget.pos : [];
+    for (const pos of positions) {
+      if (!pos || typeof pos !== "object") continue;
+      const t = typeof pos.type === "string" ? pos.type : "";
+      if (HRCHR_EXCLUDED_TYPES.has(t)) continue;
+      const o = pos.options || {};
+      const fieldName = typeof o.name === "string" ? o.name : null;
+      if (!fieldName) continue;
+      const value = hrchrCoerceJsonSafe(hrchrReadFieldValue(pos));
+      out.push({
+        placeholderId: placeholderId,
+        fieldName:
+          fieldName.length > 190 ? fieldName.slice(0, 190) : fieldName,
+        type: t || null,
+        response: value,
+        page: typeof pos.pageNumber === "number" ? pos.pageNumber : null,
+        posKey: pos.key != null ? String(pos.key).slice(0, 128) : null,
+        required:
+          o.status === "required" || o.required === true ? true : false,
+        signerRole: signerRole
+      });
+      if (out.length >= HRCHR_MAX_RESPONSES) return out;
+    }
+  }
+  return out;
+};
+// HRCHR addition v2.37.0-hrchr1 — end
+
 //function for call cloud function signPdf and generate digital signature
 export const signPdfFun = async (
   base64Url,
@@ -863,6 +972,19 @@ export const signPdfFun = async (
       isCustomCompletionMail: isCustomCompletionMail,
       signature: suffixbase64
     };
+    // HRCHR addition v2.37.0-hrchr1 — attach sanitized signer field
+    // responses so the HRCHR-customized signPdf Cloud function can persist
+    // them on contracts_Document.Placeholders before PDF flattening.
+    // Wrapped in try/catch so the extractor never breaks the existing
+    // signing path; a vanilla upstream server simply ignores the extra key.
+    try {
+      const hrchrResponses = buildHrchrResponsesFromWidgets(widgets);
+      if (Array.isArray(hrchrResponses) && hrchrResponses.length > 0) {
+        params.hrchrResponses = hrchrResponses;
+      }
+    } catch (e) {
+      // intentionally swallow: response capture must never fail signing
+    }
     const resSignPdf = await Parse.Cloud.run("signPdf", params);
     if (resSignPdf) {
       const signedPdf = JSON.parse(JSON.stringify(resSignPdf));
