@@ -70,6 +70,7 @@ import WidgetComponent from "../components/pdf/WidgetComponent";
 import PlaceholderCopy from "../components/pdf/PlaceholderCopy";
 import TextFontSetting from "../components/pdf/TextFontSetting";
 import WidgetsValueModal from "../components/pdf/WidgetsValueModal";
+import { initHrchrValidationHints } from "../components/pdf/hrchrValidationHints";
 import * as utils from "../utils";
 import { useWindowSize } from "../hook/useWindowSize";
 
@@ -105,6 +106,16 @@ function PdfRequestFiles(
   const [pdfOriginalWH, setPdfOriginalWH] = useState([]);
   const [signerPos, setSignerPos] = useState([]);
   const [signerObjectId, setSignerObjectId] = useState();
+  // Phase 7D-b: ref mirrors so the validation-hints shim can read the latest
+  // signerPos/signerObjectId without forcing the shim to re-init on every change.
+  const signerPosRef = useRef(signerPos);
+  useEffect(() => {
+    signerPosRef.current = signerPos;
+  }, [signerPos]);
+  const signerObjectIdRef = useRef(signerObjectId);
+  useEffect(() => {
+    signerObjectIdRef.current = signerObjectId;
+  }, [signerObjectId]);
   const [isUiLoading, setIsUiLoading] = useState(false);
   const [isDecline, setIsDecline] = useState({ isDeclined: false });
   const [currentSigner, setCurrentSigner] = useState(false);
@@ -189,10 +200,35 @@ function PdfRequestFiles(
   let getDocumentId = getDocId || documentId;
   useEffect(() => {
     dispatch(resetWidgetState([]));
+    let hrchrHints;
     if (getDocumentId) {
       setDocumentId(getDocumentId);
       getDocumentDetails(getDocumentId);
+      // Phase 7D-b: HRCHR signer-side validation hints shim. Silently
+      // no-ops when the <meta name="hrchr-origin"> tag is absent or the
+      // endpoint returns 404. Native OpenSign required-guard remains as
+      // the fallback authority; the server-side enforcement service is
+      // the ultimate gate at completion time.
+      try {
+        hrchrHints = initHrchrValidationHints({
+          documentId: getDocumentId,
+          getSignerPos: () => signerPosRef.current,
+          getSignerObjectId: () => signerObjectIdRef.current,
+          setIsAlert
+        });
+      } catch (_e) {
+        hrchrHints = undefined;
+      }
     }
+    return () => {
+      try {
+        if (hrchrHints && typeof hrchrHints.teardown === "function") {
+          hrchrHints.teardown();
+        }
+      } catch (_e) {
+        /* ignore */
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     getDocumentId

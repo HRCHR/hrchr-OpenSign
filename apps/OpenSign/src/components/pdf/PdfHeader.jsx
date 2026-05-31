@@ -320,6 +320,7 @@ function Header(props) {
                     ) : (
                       <div
                         data-tut="reactourThird"
+                        data-hrchr-finish-btn="true"
                         onClick={() => props?.embedWidgetsData()}
                         className="border-none font-[650] text-[14px] op-link op-link-primary no-underline"
                       >
@@ -464,6 +465,7 @@ function Header(props) {
                 {props?.isPublicTemplate && (
                   <div
                     data-tut="reactourThird"
+                    data-hrchr-finish-btn="true"
                     onClick={() => props?.embedWidgetsData()}
                     className="border-none font-[650] text-[14px] pr-2 op-link op-link-primary no-underline"
                   >
@@ -599,6 +601,7 @@ function Header(props) {
                     )}
                     <button
                       type="button"
+                      data-hrchr-finish-btn="true"
                       className="op-btn op-btn-primary op-btn-sm mr-[3px] shadow"
                       onClick={() => props?.embedWidgetsData()}
                     >
@@ -661,6 +664,7 @@ function Header(props) {
             <div className="flex">
               <button
                 type="button"
+                data-hrchr-finish-btn="true"
                 className="op-btn op-btn-primary op-btn-sm  shadow"
                 onClick={() => props?.embedWidgetsData()}
               >
@@ -678,6 +682,7 @@ function Header(props) {
               </button>
               <button
                 type="button"
+                data-hrchr-finish-btn="true"
                 className="op-btn op-btn-primary op-btn-sm mr-[3px]"
                 onClick={() => props?.embedWidgetsData()}
               >
